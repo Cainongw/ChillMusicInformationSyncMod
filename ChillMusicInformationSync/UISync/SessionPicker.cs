@@ -98,7 +98,7 @@ namespace ChillMusicInformationSync.UISync
             ApplyVisibility(ShouldShow());
         }
         private bool ShouldShow() => sources != null && sources.Length > 1 && active >= 0 && active < sources.Length
-            && SMTCStatus.IsControlledByMod && SMTCStatus.IsPlaying && !SMTCStatus.IsSwitchingToBuiltIn
+            && SMTCStatus.IsControlledByMod && (SMTCStatus.IsPlaying || SMTCStatus.IsPausedInGame) && !SMTCStatus.IsSwitchingToBuiltIn
             && !(playlistPanel && playlistPanel.activeInHierarchy);
 
         private void ApplyVisibility(bool visible)
