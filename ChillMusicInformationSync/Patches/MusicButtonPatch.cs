@@ -65,7 +65,7 @@ namespace ChillMusicInformationSync.Patches
                 {
                     // --- 1. 执行暂停逻辑 ---
                     SMTCStatus.PlayAttemptId++;
-                    SMTCImport.SMTC_PauseFromGameButton();
+                    SMTCImport.SMTC_Pause();
                     MusicUISync.SetButtonToPlay();
                 }
                 else

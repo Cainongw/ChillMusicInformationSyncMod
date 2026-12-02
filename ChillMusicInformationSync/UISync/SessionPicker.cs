@@ -97,8 +97,9 @@ namespace ChillMusicInformationSync.UISync
             sources = SMTCImport.Instance.GetSessions(out active, out revision);
             ApplyVisibility(ShouldShow());
         }
+        // Playback starts external ownership; pausing or selecting another session does not end it.
         private bool ShouldShow() => sources != null && sources.Length > 1 && active >= 0 && active < sources.Length
-            && SMTCStatus.IsControlledByMod && (SMTCStatus.IsPlaying || SMTCStatus.IsPausedInGame) && !SMTCStatus.IsSwitchingToBuiltIn
+            && SMTCStatus.IsControlledByMod && !SMTCStatus.IsSwitchingToBuiltIn
             && !(playlistPanel && playlistPanel.activeInHierarchy);
 
         private void ApplyVisibility(bool visible)
@@ -119,8 +120,6 @@ namespace ChillMusicInformationSync.UISync
         private void Select(int direction)
         {
             if (!ShouldShow() || active + direction < 0 || active + direction >= sources.Length) return;
-            if (!SMTCStatus.IsControlledByMod) MusicUISync.PauseGameMusic();
-            SMTCStatus.IsControlledByMod = true; SMTCStatus.IsSwitchingToBuiltIn = false;
             SMTCImport.SMTC_SelectSession(direction, revision, 1);
         }
         private const float Duration = .36f;

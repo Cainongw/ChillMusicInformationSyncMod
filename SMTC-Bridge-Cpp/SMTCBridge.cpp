@@ -1,6 +1,5 @@
 // SafeSMTC.cpp — 事件驱动安全版本（针对 C# 回调）
 #include <string>
-#include <chrono>
 #include <vector>
 #include <mutex>
 #include <atomic>
@@ -36,10 +35,6 @@ static std::vector<uint8_t> g_coverBuffer;
 static int64_t g_positionTicks = 0;
 static int64_t g_durationTicks = 0;
 static bool g_isPlaying = false;
-static bool g_pausedInGame = false; // Published with playback state under g_dataMutex.
-// Worker only. An ignored pause command must not count as a later external pause.
-using Clock = std::chrono::steady_clock;
-static Clock::time_point g_pauseDeadline{};
 static bool g_hasNewCover = false;
 static std::atomic<bool> g_isDataDirty{ false }; // 新增：数据是否发生变化标记
 
@@ -237,14 +232,8 @@ static void UpdatePlaybackInfo_Internal(GlobalSystemMediaTransportControlsSessio
             bool changed = false;
             {
                 std::lock_guard<std::mutex> lk(g_dataMutex);
-                using Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
-                const auto status = info.PlaybackStatus();
-                const bool newIsPlaying = status == Status::Playing;
-                const bool keepPicker = status == Status::Paused &&
-                    (g_pausedInGame || Clock::now() < g_pauseDeadline);
-                if (!newIsPlaying || !g_isPlaying) g_pauseDeadline = {};
-                if (g_isPlaying != newIsPlaying || g_pausedInGame != keepPicker) {
-                    g_pausedInGame = keepPicker;
+                bool newIsPlaying = (info.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                if (g_isPlaying != newIsPlaying) {
                     g_isPlaying = newIsPlaying;
                     changed = true;
                 }
@@ -276,7 +265,7 @@ static void SetupSessionEvents_Internal(GlobalSystemMediaTransportControlsSessio
     UpdateMediaProperties(session, epoch);
 }
 
-static void PublishSelection(Session next, bool listChanged, bool selectedInGame = false) {
+static void PublishSelection(Session next, bool listChanged) {
     const bool changed = next != g_currentSession;
     if (changed) UnregisterCurrentSessionEvents();
     std::string names;
@@ -293,8 +282,6 @@ static void PublishSelection(Session next, bool listChanged, bool selectedInGame
         std::lock_guard<std::mutex> lock(g_dataMutex);
         if (changed) {
             ++g_epoch;
-            g_pausedInGame = false;
-            g_pauseDeadline = selectedInGame ? Clock::now() + std::chrono::seconds(3) : Clock::time_point{};
             g_title.clear(); g_artist.clear(); g_coverBuffer.clear();
             g_isPlaying = false; g_durationTicks = g_positionTicks = 0;
         }
@@ -324,10 +311,6 @@ static void OnSessionManagerChanged_Internal() {
         for (auto const& s : g_sessions) {
             try { if (s.GetPlaybackInfo().PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) { next = s; break; } } catch (...) {}
         }
-        // Windows can change its preferred session in response to our Pause command.
-        if (!next && (g_pausedInGame || Clock::now() < g_pauseDeadline) &&
-            std::find(g_sessions.begin(), g_sessions.end(), g_currentSession) != g_sessions.end())
-            next = g_currentSession;
         if (!next && !g_sessions.empty()) {
             next = g_manager.GetCurrentSession();
             if (std::find(g_sessions.begin(), g_sessions.end(), next) == g_sessions.end()) next = g_sessions.front();
@@ -351,7 +334,7 @@ extern "C" __declspec(dllexport) void SMTC_SelectSession(int value, int revision
         int i = relative ? g_activeIndex + (value < 0 ? -1 : 1) : value;
         if (i < 0 || i >= n) return;
         g_pin = g_sessions[i];
-        PublishSelection(g_pin, false, true);
+        PublishSelection(g_pin, false);
     });
 }
 
@@ -407,7 +390,7 @@ static void WorkerThreadFunc() {
         catch (...) {}
 
         if (g_sessionsChangedToken.value) { g_manager.SessionsChanged(g_sessionsChangedToken); g_sessionsChangedToken = {}; }
-        g_sessions.clear(); g_pin = nullptr; g_pauseDeadline = {}; ++g_epoch;
+        g_sessions.clear(); g_pin = nullptr; ++g_epoch;
         g_manager = nullptr;
         g_currentSession = nullptr;
     }
@@ -449,7 +432,7 @@ extern "C" __declspec(dllexport) void ShutdownSMTC() {
     if (g_workerThread.joinable()) { try { g_workerThread.join(); } catch (...) {} }
     {
         std::lock_guard<std::mutex> lk(g_dataMutex);
-        g_title.clear(); g_artist.clear(); g_coverBuffer.clear(); g_positionTicks = 0; g_durationTicks = 0; g_isPlaying = g_pausedInGame = false; g_hasNewCover = false;
+        g_title.clear(); g_artist.clear(); g_coverBuffer.clear(); g_positionTicks = 0; g_durationTicks = 0; g_isPlaying = false; g_hasNewCover = false;
     }
     g_externalCallback = nullptr; // 清理回调
 }
@@ -466,25 +449,7 @@ static void EnqueueControl(std::function<void(GlobalSystemMediaTransportControls
 }
 extern "C" __declspec(dllexport) void SMTC_PlayPause() { EnqueueControl([](auto session) { session.TryTogglePlayPauseAsync(); }); }
 extern "C" __declspec(dllexport) void SMTC_Play() { EnqueueControl([](auto session) { session.TryPlayAsync(); }); }
-extern "C" __declspec(dllexport) void SMTC_PauseFromGameButton() {
-    EnqueueControl([](auto session) {
-        session.TryPauseAsync();
-        g_pauseDeadline = Clock::now() + std::chrono::seconds(3);
-    });
-}
-extern "C" __declspec(dllexport) void SMTC_Pause() {
-    EnqueueControl([](auto session) {
-        g_pauseDeadline = {};
-        bool changed;
-        {
-            std::lock_guard<std::mutex> lock(g_dataMutex);
-            changed = g_pausedInGame;
-            g_pausedInGame = false;
-        }
-        if (changed) TriggerCallback(SMTC_EventType::PlaybackStatusChanged);
-        session.TryPauseAsync();
-    });
-}
+extern "C" __declspec(dllexport) void SMTC_Pause() { EnqueueControl([](auto session) { session.TryPauseAsync(); }); }
 extern "C" __declspec(dllexport) void SMTC_Next() { EnqueueControl([](auto session) { session.TrySkipNextAsync(); }); }
 extern "C" __declspec(dllexport) void SMTC_Previous() { EnqueueControl([](auto session) { session.TrySkipPreviousAsync(); }); }
 extern "C" __declspec(dllexport) void SMTC_VolumeUp() { EnqueueTask([]() { try { ChangeSystemVolumeBy(0.05); } catch (...) {} }); }
@@ -505,10 +470,6 @@ extern "C" __declspec(dllexport) int SMTC_GetTitle(char* buffer, int len) {
 extern "C" __declspec(dllexport) int SMTC_GetArtist(char* buffer, int len) { /* ... 原有实现 ... */
     if (!buffer || len <= 0) return 0; std::lock_guard<std::mutex> lk(g_dataMutex); if (g_artist.empty()) return 0;
     int copyLen = std::min<int>(len - 1, (int)g_artist.size()); memcpy(buffer, g_artist.data(), copyLen); buffer[copyLen] = '\0'; return copyLen;
-}
-extern "C" __declspec(dllexport) int SMTC_GetPickerPlaybackState() {
-    std::lock_guard<std::mutex> lk(g_dataMutex);
-    return g_isPlaying ? 1 : (g_pausedInGame ? 2 : 0);
 }
 extern "C" __declspec(dllexport) bool SMTC_GetPlaybackStatus() {
     std::lock_guard<std::mutex> lk(g_dataMutex);

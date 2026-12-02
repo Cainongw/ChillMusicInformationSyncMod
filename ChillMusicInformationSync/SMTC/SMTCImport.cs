@@ -44,12 +44,6 @@ namespace ChillMusicInformationSync.SMTC
         [DllImport(DllName, CallingConvention = NativeCall)]
         private static extern bool SMTC_GetPlaybackStatus();
 
-        internal enum PickerPlaybackState { Inactive, Playing, PausedInGame }
-        [DllImport(DllName, CallingConvention = NativeCall)]
-        internal static extern PickerPlaybackState SMTC_GetPickerPlaybackState();
-        [DllImport(DllName, CallingConvention = NativeCall)]
-        internal static extern void SMTC_PauseFromGameButton();
-
         [DllImport(DllName, CallingConvention = NativeCall)]
         private static extern void SMTC_GetTimeline(out long position, out long duration);
         [DllImport(DllName, CallingConvention = NativeCall)]

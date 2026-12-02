@@ -118,9 +118,7 @@ namespace ChillMusicInformationSync.SMTC
 
         private void UpdatePlaybackStatus()
         {
-            var state = SMTCImport.SMTC_GetPickerPlaybackState();
-            SMTCStatus.IsPausedInGame = state == PickerPlaybackState.PausedInGame;
-            bool isPlaying = state == PickerPlaybackState.Playing;
+            bool isPlaying = SMTCImport.Instance.IsPlaying();
             SMTCStatus.IsPlaying = isPlaying;
             SMTCStatus.PlayAttemptId++;
             if (SMTCStatus.IsSwitchingToBuiltIn && !isPlaying)

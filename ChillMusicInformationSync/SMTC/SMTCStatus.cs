@@ -8,7 +8,6 @@
         public static string CurrentArtist { get; set; } = string.Empty;
 
         public static bool IsPlaying { get; set; } = false;
-        internal static bool IsPausedInGame { get; set; }
         public static bool IsControlledByMod { get; set; } = false;
         public static bool IsSwitchingToBuiltIn { get; set; } = false;
 
