@@ -48,7 +48,15 @@ static winrt::event_token g_playbackInfoToken{};
 static std::mutex g_queueMutex;
 static std::condition_variable g_queueCv;
 static std::queue<std::function<void()>> g_taskQueue;
-static bool g_isChangingSession = false;
+// WinRT session objects and the pin are owned by the worker. Only the published
+// picker snapshot and media cache cross threads (under g_dataMutex).
+using Session = GlobalSystemMediaTransportControlsSession;
+static std::vector<Session> g_sessions;
+static Session g_pin = nullptr;
+static winrt::event_token g_sessionsChangedToken{};
+static std::atomic<uint64_t> g_epoch{0};
+static std::string g_sourceNames;
+static int g_activeIndex = -1, g_revision = 0;
 
 // ================= C# 回调接口定义 =================
 // 定义事件类型：0=媒体属性(Title/Artist/Cover), 1=时间轴(Position/Duration), 2=播放状态(Playing)
@@ -56,6 +64,7 @@ enum SMTC_EventType {
     MediaPropertiesChanged = 0,
     TimelineChanged = 1,
     PlaybackStatusChanged = 2,
+    SessionListChanged = 4,
     SessionChanged = 3 // 内部使用，但可以暴露给 C#
 };
 
@@ -131,7 +140,7 @@ static void TriggerCallback(SMTC_EventType eventType) {
 
 
 // ================= Update 函数（在 Worker 线程中执行） =================
-fire_and_forget UpdateMediaProperties(GlobalSystemMediaTransportControlsSession session) {
+fire_and_forget UpdateMediaProperties(GlobalSystemMediaTransportControlsSession session, uint64_t epoch) {
     try {
         auto strongSession = session;
         auto props = co_await strongSession.TryGetMediaPropertiesAsync();
@@ -140,7 +149,7 @@ fire_and_forget UpdateMediaProperties(GlobalSystemMediaTransportControlsSession 
 
         bool changed = false;
         {
-            std::lock_guard<std::mutex> lk(g_dataMutex);
+            std::lock_guard<std::mutex> lk(g_dataMutex); if (epoch != g_epoch.load()) co_return;
             std::string newTitle = WinRTStringToString(props.Title());
             std::string newArtist = WinRTStringToString(props.Artist());
 
@@ -165,7 +174,7 @@ fire_and_forget UpdateMediaProperties(GlobalSystemMediaTransportControlsSession 
                 reader.ReadBytes(localBuf);
 
                 {
-                    std::lock_guard<std::mutex> lk(g_dataMutex);
+                    std::lock_guard<std::mutex> lk(g_dataMutex); if (epoch != g_epoch.load()) co_return;
                     // 实际项目中，你可能需要比较 localBuf 和 g_coverBuffer 来避免不必要的更新
                     // 这里我们简单地认为获取成功就更新
                     g_coverBuffer = std::move(localBuf);
@@ -175,7 +184,7 @@ fire_and_forget UpdateMediaProperties(GlobalSystemMediaTransportControlsSession 
             }
         }
         else {
-            std::lock_guard<std::mutex> lk(g_dataMutex);
+            std::lock_guard<std::mutex> lk(g_dataMutex); if (epoch != g_epoch.load()) co_return;
             if (!g_coverBuffer.empty()) {
                 g_coverBuffer.clear();
                 g_hasNewCover = false;
@@ -241,69 +250,93 @@ static void UpdatePlaybackInfo_Internal(GlobalSystemMediaTransportControlsSessio
 // ... (SetupSessionEvents_Internal, OnSessionManagerChanged_Internal, WorkerThreadFunc 保持原有逻辑，但 OnSessionManagerChanged_Internal 应在最后触发 SessionChanged 事件) ...
 static void SetupSessionEvents_Internal(GlobalSystemMediaTransportControlsSession session) {
     if (!session) return;
-    winrt::weak_ref<GlobalSystemMediaTransportControlsSession> weakSession{ session };
-
-    g_mediaPropertiesToken = session.MediaPropertiesChanged([weakSession](auto&& s, auto&&) {
-        EnqueueTask([weakSession]() { if (auto strong = weakSession.get()) { UpdateMediaProperties(strong); } });
-        });
-    g_timelinePropertiesToken = session.TimelinePropertiesChanged([weakSession](auto&& s, auto&&) {
-        EnqueueTask([weakSession]() { if (auto strong = weakSession.get()) { UpdateTimeline_Internal(strong); } });
-        });
-    g_playbackInfoToken = session.PlaybackInfoChanged([weakSession](auto&& s, auto&&) {
-        EnqueueTask([weakSession]() { if (auto strong = weakSession.get()) { UpdatePlaybackInfo_Internal(strong); } });
-        });
-
-    // 启动一次初始读取
-    EnqueueTask([weakSession]() {
-        if (auto strong = weakSession.get()) {
-            UpdateMediaProperties(strong);
-            UpdateTimeline_Internal(strong);
-            UpdatePlaybackInfo_Internal(strong);
-        }
-        });
+    const auto epoch = g_epoch.load();
+    g_mediaPropertiesToken = session.MediaPropertiesChanged([epoch](auto&&, auto&&) {
+        EnqueueTask([epoch] { if (epoch == g_epoch && g_currentSession) UpdateMediaProperties(g_currentSession, epoch); });
+    });
+    g_timelinePropertiesToken = session.TimelinePropertiesChanged([epoch](auto&&, auto&&) {
+        EnqueueTask([epoch] { if (epoch == g_epoch && g_currentSession) UpdateTimeline_Internal(g_currentSession); });
+    });
+    g_playbackInfoToken = session.PlaybackInfoChanged([epoch](auto&&, auto&&) {
+        EnqueueTask([epoch] { if (epoch == g_epoch && g_currentSession) UpdatePlaybackInfo_Internal(g_currentSession); });
+    });
+    UpdateTimeline_Internal(session);
+    UpdatePlaybackInfo_Internal(session);
+    UpdateMediaProperties(session, epoch);
 }
 
+static void PublishSelection(Session next, bool listChanged) {
+    const bool changed = next != g_currentSession;
+    if (changed) UnregisterCurrentSessionEvents();
+    std::string names;
+    int active = -1;
+    for (size_t i = 0; i < g_sessions.size(); ++i) {
+        if (i) names += '\n';
+        if (g_sessions[i] == next) active = static_cast<int>(i);
+        std::string name;
+        try { name = to_string(g_sessions[i].SourceAppUserModelId()); } catch (...) {}
+        std::replace(name.begin(), name.end(), '\n', ' ');
+        names += name.empty() ? "Media player" : name;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_dataMutex);
+        if (changed) {
+            ++g_epoch;
+            g_title.clear(); g_artist.clear(); g_coverBuffer.clear();
+            g_isPlaying = false; g_durationTicks = g_positionTicks = 0;
+        }
+        g_sourceNames = std::move(names); g_activeIndex = active;
+        if (listChanged) ++g_revision;
+    }
+    g_currentSession = next;
+    if (changed && next) SetupSessionEvents_Internal(next);
+    if (changed) TriggerCallback(SMTC_EventType::SessionChanged);
+    else if (listChanged) TriggerCallback(SMTC_EventType::SessionListChanged);
+}
 
 static void OnSessionManagerChanged_Internal() {
-    if (!g_manager) return;
-    if (g_isChangingSession) return;
-    g_isChangingSession = true;
-
-    UnregisterCurrentSessionEvents();
-    g_currentSession = nullptr;
-
-    GlobalSystemMediaTransportControlsSession bestSession = nullptr;
-    try {
-        auto sessions = g_manager.GetSessions();
-        for (auto const& s : sessions) {
-            try {
-                auto info = s.GetPlaybackInfo();
-                if (info && info.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
-                    bestSession = s;
-                    break;
-                }
-            }
-            catch (...) {}
+    auto view = g_manager.GetSessions();
+    std::vector<Session> available(view.begin(), view.end());
+    // Keep the existing order so a change of system focus doesn't shuffle the arrows.
+    std::vector<Session> ordered;
+    for (auto const& s : g_sessions)
+        if (std::find(available.begin(), available.end(), s) != available.end()) ordered.push_back(s);
+    for (auto const& s : available)
+        if (std::find(ordered.begin(), ordered.end(), s) == ordered.end()) ordered.push_back(s);
+    const bool dirty = ordered != g_sessions;
+    g_sessions = std::move(ordered);
+    if (std::find(g_sessions.begin(), g_sessions.end(), g_pin) == g_sessions.end()) g_pin = nullptr;
+    Session next = g_pin;
+    if (!next) {
+        for (auto const& s : g_sessions) {
+            try { if (s.GetPlaybackInfo().PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) { next = s; break; } } catch (...) {}
         }
-        if (!bestSession) {
-            bestSession = g_manager.GetCurrentSession();
+        if (!next && !g_sessions.empty()) {
+            next = g_manager.GetCurrentSession();
+            if (std::find(g_sessions.begin(), g_sessions.end(), next) == g_sessions.end()) next = g_sessions.front();
         }
     }
-    catch (...) {}
-
-    g_currentSession = bestSession;
-    if (g_currentSession) {
-        SetupSessionEvents_Internal(g_currentSession);
-        // 确保首次加载也触发事件（因为 SetupSessionEvents_Internal 会 Enqueue 初始读取）
-    }
-
-    g_isChangingSession = false;
-
-    // **新增：Session 切换完成，通知外部**
-    g_isDataDirty.store(true);
-    TriggerCallback(SMTC_EventType::SessionChanged);
+    PublishSelection(next, dirty);
 }
 
+// Length-prefixed snapshot: never truncate UTF-8; a caller can resize and retry.
+extern "C" __declspec(dllexport) int SMTC_GetSessions(char* buffer, int capacity, int* active, int* revision) {
+    std::lock_guard<std::mutex> lock(g_dataMutex);
+    *active = g_activeIndex; *revision = g_revision;
+    const int len = static_cast<int>(g_sourceNames.size());
+    if (len && capacity >= len) memcpy(buffer, g_sourceNames.data(), len);
+    return len;
+}
+extern "C" __declspec(dllexport) void SMTC_SelectSession(int value, int revision, int relative) {
+    EnqueueTask([=] {
+        const int n = static_cast<int>(g_sessions.size());
+        if (!n || revision != g_revision) return;
+        int i = relative ? g_activeIndex + (value < 0 ? -1 : 1) : value;
+        if (i < 0 || i >= n) return;
+        g_pin = g_sessions[i];
+        PublishSelection(g_pin, false);
+    });
+}
 
 static void WorkerThreadFunc() {
     init_apartment();
@@ -326,6 +359,7 @@ static void WorkerThreadFunc() {
             });
 
         // 首次执行一次
+        g_sessionsChangedToken = g_manager.SessionsChanged([](auto&&, auto&&) { EnqueueTask([] { OnSessionManagerChanged_Internal(); }); });
         EnqueueTask([]() { OnSessionManagerChanged_Internal(); });
 
         // 主循环：等待任务并执行
@@ -355,6 +389,8 @@ static void WorkerThreadFunc() {
         }
         catch (...) {}
 
+        if (g_sessionsChangedToken.value) { g_manager.SessionsChanged(g_sessionsChangedToken); g_sessionsChangedToken = {}; }
+        g_sessions.clear(); g_pin = nullptr; ++g_epoch;
         g_manager = nullptr;
         g_currentSession = nullptr;
     }

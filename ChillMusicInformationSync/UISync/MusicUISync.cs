@@ -37,6 +37,7 @@ namespace ChillMusicInformationSync.UISync
                 return;
             }
 
+            SessionPicker.Attach(_musicUIInstance);
             _logger?.LogInfo($"成功找到 MusicUI 实例：{_musicUIInstance.name} (GameObject)");
             if (!IsMusicUIActiveInHierarchy()) return;
 

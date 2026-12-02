@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -17,6 +17,7 @@ namespace ChillMusicInformationSync.SMTC
             MediaPropertiesChanged = 0, // Title, Artist, Cover 变化
             TimelineChanged = 1,        // Position, Duration 变化
             PlaybackStatusChanged = 2,  // 播放状态变化
+            SessionListChanged = 4,
             SessionChanged = 3          // Session 切换 (如切换播放器)
         }
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -49,6 +50,20 @@ namespace ChillMusicInformationSync.SMTC
         private static extern void SMTC_SetTimeline(long positionTicks);
         [DllImport(DllName, CallingConvention = NativeCall)]
         private static extern int SMTC_GetCoverImage(byte[] buffer, int len);
+
+        [DllImport(DllName, CallingConvention = NativeCall)]
+        private static extern int SMTC_GetSessions([Out] byte[] names, int capacity, out int active, out int revision);
+        [DllImport(DllName, CallingConvention = NativeCall)]
+        internal static extern void SMTC_SelectSession(int indexOrDirection, int revision, int relative);
+
+        private byte[] _sessionNames = new byte[1024];
+        internal string[] GetSessions(out int active, out int revision)
+        {
+            int len;
+            while ((len = SMTC_GetSessions(_sessionNames, _sessionNames.Length, out active, out revision)) > _sessionNames.Length)
+                _sessionNames = new byte[len];
+            return len == 0 ? Array.Empty<string>() : Encoding.UTF8.GetString(_sessionNames, 0, len).Split('\n');
+        }
 
         // DllImport 声明: 控制
         [DllImport(DllName, CallingConvention = NativeCall)]
