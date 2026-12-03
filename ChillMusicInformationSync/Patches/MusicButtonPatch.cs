@@ -2,6 +2,7 @@
 using ChillMusicInformationSync.SMTC;
 using ChillMusicInformationSync.UISync;
 using HarmonyLib;
+using System;
 using System.Collections;
 using UnityEngine;
 
@@ -131,6 +132,60 @@ namespace ChillMusicInformationSync.Patches
                 return false;
             }
             return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(FacilityMusic), "IsMusicEmpty", MethodType.Getter)]
+    public static class IsMusicEmptyPatch
+    {
+        [HarmonyPostfix]
+        public static void Postfix(ref bool __result)
+        {
+            if (SMTCStatus.IsControlledByMod)
+            {
+                __result = false;
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(MusicService), "IsAllExcludedMusicFromPlaylist", MethodType.Getter)]
+    public static class IsAllExcludedMusicPatch
+    {
+        [HarmonyPostfix]
+        public static void Postfix(ref bool __result)
+        {
+            if (SMTCStatus.IsControlledByMod)
+            {
+                __result = false;
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(FacilityMusic), "UpdateFacility")]
+    public static class UpdateFacilityEmptyProgressPatch
+    {
+        // 每帧都会调用，缓存成委托避免反射 Invoke 的装箱和数组分配
+        private static readonly Action<FacilityMusic, float> UpdateProgressBarUI;
+
+        static UpdateFacilityEmptyProgressPatch()
+        {
+            var method = AccessTools.Method(typeof(FacilityMusic), "UpdateProgressBarUI", new[] { typeof(float) });
+            if (method != null)
+            {
+                UpdateProgressBarUI = AccessTools.MethodDelegate<Action<FacilityMusic, float>>(method);
+            }
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(FacilityMusic __instance)
+        {
+            if (!SMTCStatus.IsControlledByMod || __instance.PlayingMusic != null || UpdateProgressBarUI == null)
+            {
+                return;
+            }
+
+            // GetCurrentMusicProgress 已被 MusicServiceProgressPatch 接管，返回的是 SMTC 进度
+            UpdateProgressBarUI(__instance, __instance.MusicService.GetCurrentMusicProgress());
         }
     }
 }
