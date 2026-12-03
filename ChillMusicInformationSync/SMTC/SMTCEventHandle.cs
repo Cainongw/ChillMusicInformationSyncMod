@@ -108,7 +108,7 @@ namespace ChillMusicInformationSync.SMTC
             SMTCStatus.CurrentTitle = title;
             SMTCStatus.CurrentArtist = artist;
 
-            if (IsFacilityUIActive())
+            if (SMTCStatus.IsControlledByMod && IsFacilityUIActive())
             {
                 MusicUISync.changeMusicTrigger(title, artist, MusicChangeKind.Manual);
                 MusicCoverMananger.RefreshCoverInCenterIcons();
@@ -129,11 +129,13 @@ namespace ChillMusicInformationSync.SMTC
             {
                 SMTCStatus.IsSwitchingToBuiltIn = false;
                 SMTCStatus.IsControlledByMod = true;
+                string title = SMTCImport.Instance.GetTitle();
+                string artist = SMTCImport.Instance.GetArtist();
+                SMTCStatus.CurrentTitle = title;
+                SMTCStatus.CurrentArtist = artist;
                 if (IsFacilityUIActive())
                 {
                     MusicUISync.PauseGameMusic();
-                    string title = SMTCImport.Instance.GetTitle();
-                    string artist = SMTCImport.Instance.GetArtist();
                     UISync.MusicUISync.changeMusicTrigger(title, artist, MusicChangeKind.Manual);
                     MusicCoverMananger.RefreshCoverInCenterIcons();
                     UISync.MusicUISync.SetButtonToPause();
@@ -142,7 +144,7 @@ namespace ChillMusicInformationSync.SMTC
             }
             else
             {
-                if (IsFacilityUIActive())
+                if (SMTCStatus.IsControlledByMod && IsFacilityUIActive())
                 {
                     UISync.MusicUISync.SetButtonToPlay();
                     MusicUISync.SetGameMainState(false);
